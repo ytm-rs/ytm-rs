@@ -1,0 +1,365 @@
+//! Configurable shortcuts, including system-wide media shortcuts that work while
+//! another app has the keyboard or the window is minimized or in the tray.
+//!
+//! The combinations live in `hotkeys.json` in the app data folder, one readable string
+//! each (`"shift+alt+KeyP"`).
+
+use std::fs;
+use std::path::Path;
+
+use crossbeam_channel::{Receiver, unbounded};
+use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use serde::{Deserialize, Serialize};
+
+const FILE: &str = "hotkeys.json";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cmd {
+    TogglePlay,
+    Next,
+    Prev,
+    VolumeUp,
+    VolumeDown,
+    Recognize,
+    OpenSettings,
+}
+
+impl Cmd {
+    pub const GLOBAL: [Cmd; 6] = [Self::TogglePlay, Self::Next, Self::Prev, Self::VolumeUp, Self::VolumeDown, Self::Recognize];
+
+    fn all() -> impl Iterator<Item = Cmd> {
+        Self::GLOBAL.into_iter().chain([Self::OpenSettings])
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TogglePlay => crate::tr!("settings-play-pause"),
+            Self::Next => crate::tr!("player-next-song"),
+            Self::Prev => crate::tr!("player-previous-song"),
+            Self::VolumeUp => crate::tr!("window-keyboard-volume-up"),
+            Self::VolumeDown => crate::tr!("window-keyboard-volume-down"),
+            Self::Recognize => crate::tr!("recognize-song"),
+            Self::OpenSettings => crate::tr!("settings-shortcut-open-settings"),
+        }
+    }
+}
+
+/// The combination for each command. A file missing one gets the default for it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct Bindings {
+    play_pause: String,
+    next: String,
+    prev: String,
+    volume_up: String,
+    volume_down: String,
+    recognize: String,
+    open_settings: String,
+    /// Off: none of them is registered, and each keeps its combination.
+    pub enabled: bool,
+    /// The commands switched off one by one.
+    off: Vec<Cmd>,
+}
+
+impl Default for Bindings {
+    fn default() -> Self {
+        let combo = |key: &str| format!("shift+alt+{key}");
+        Self {
+            play_pause: combo("KeyP"),
+            next: combo("KeyN"),
+            prev: combo("KeyB"),
+            volume_up: combo("Equal"),
+            volume_down: combo("Minus"),
+            // None until it's set: a combination taken from every app on upgrade isn't asked for.
+            recognize: String::new(),
+            // The Mac app menu already has Settings… on ⌘,.
+            open_settings: if cfg!(target_os = "macos") { String::new() } else { "control+Comma".to_owned() },
+            enabled: true,
+            off: Vec::new(),
+        }
+    }
+}
+
+impl Bindings {
+    pub fn get(&self, cmd: Cmd) -> &str {
+        match cmd {
+            Cmd::TogglePlay => &self.play_pause,
+            Cmd::Next => &self.next,
+            Cmd::Prev => &self.prev,
+            Cmd::VolumeUp => &self.volume_up,
+            Cmd::VolumeDown => &self.volume_down,
+            Cmd::Recognize => &self.recognize,
+            Cmd::OpenSettings => &self.open_settings,
+        }
+    }
+
+    pub fn set(&mut self, cmd: Cmd, combo: String) {
+        let slot = match cmd {
+            Cmd::TogglePlay => &mut self.play_pause,
+            Cmd::Next => &mut self.next,
+            Cmd::Prev => &mut self.prev,
+            Cmd::VolumeUp => &mut self.volume_up,
+            Cmd::VolumeDown => &mut self.volume_down,
+            Cmd::Recognize => &mut self.recognize,
+            Cmd::OpenSettings => &mut self.open_settings,
+        };
+        *slot = combo;
+    }
+
+    /// Its own switch, whatever the one for all of them says.
+    pub fn is_on(&self, cmd: Cmd) -> bool {
+        !self.off.contains(&cmd)
+    }
+
+    pub fn set_on(&mut self, cmd: Cmd, on: bool) {
+        self.off.retain(|c| *c != cmd);
+        if !on {
+            self.off.push(cmd);
+        }
+    }
+
+    /// The other command already on `hotkey`, if any.
+    pub fn used_by(&self, hotkey: HotKey, except: Cmd) -> Option<Cmd> {
+        Cmd::all().find(|c| *c != except && self.get(*c).parse::<HotKey>().is_ok_and(|h| h.id() == hotkey.id()))
+    }
+
+    /// The saved combinations, or the defaults when there's no readable file.
+    pub fn load(dir: &Path) -> Self {
+        let path = dir.join(FILE);
+        let Ok(text) = fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&text).unwrap_or_else(|e| {
+            log::warn!("ignoring unreadable {}: {e}", path.display());
+            Self::default()
+        })
+    }
+
+    pub fn save(&self, dir: &Path) -> std::io::Result<()> {
+        fs::create_dir_all(dir)?;
+        let path = dir.join(FILE);
+        let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        // Beside it and renamed, so a crash can't leave half a file.
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, text)?;
+        fs::rename(&tmp, &path)
+    }
+}
+
+/// Without Ctrl, Alt or the system key, a combination would take a plain key or a
+/// capital letter away from every app.
+pub fn safe_to_grab(mods: Modifiers) -> bool {
+    mods.intersects(Modifiers::CONTROL | Modifiers::ALT | Modifiers::META)
+}
+
+/// F13 to F24 type nothing, so they can be a shortcut on their own.
+pub fn safe_alone(key: Code) -> bool {
+    use Code::*;
+    matches!(key, F13 | F14 | F15 | F16 | F17 | F18 | F19 | F20 | F21 | F22 | F23 | F24)
+}
+
+/// The keycaps for a saved combination (`["Alt", "Shift", "P"]`). One that doesn't
+/// parse shows as it's written, so the file's mistake can be found.
+pub fn keycaps(combo: &str) -> Vec<String> {
+    if combo.is_empty() {
+        return Vec::new();
+    }
+    let Ok(hotkey) = combo.parse::<HotKey>() else {
+        return vec![combo.to_owned()];
+    };
+    let mac = cfg!(target_os = "macos");
+    let meta = if mac { "Cmd" } else if cfg!(windows) { "Win" } else { "Super" };
+    let mods = [
+        (Modifiers::CONTROL, "Ctrl"),
+        (Modifiers::ALT, if mac { "Option" } else { "Alt" }),
+        (Modifiers::SHIFT, "Shift"),
+        (Modifiers::META, meta),
+    ];
+    let mut caps: Vec<String> = mods.iter().filter(|(m, _)| hotkey.mods.contains(*m)).map(|(_, name)| (*name).to_owned()).collect();
+    caps.push(key_name(hotkey.key));
+    caps
+}
+
+fn key_name(key: Code) -> String {
+    let symbol = match key {
+        Code::Equal => "=",
+        Code::Minus => "-",
+        Code::Comma => ",",
+        Code::Period => ".",
+        Code::Semicolon => ";",
+        Code::Slash => "/",
+        Code::Backslash => "\\",
+        Code::BracketLeft => "[",
+        Code::BracketRight => "]",
+        Code::Backquote => "`",
+        Code::ArrowUp => "↑",
+        Code::ArrowDown => "↓",
+        Code::ArrowLeft => "←",
+        Code::ArrowRight => "→",
+        _ => "",
+    };
+    if !symbol.is_empty() {
+        return symbol.to_owned();
+    }
+    let name = key.to_string();
+    name.strip_prefix("Key").or_else(|| name.strip_prefix("Digit")).unwrap_or(&name).to_owned()
+}
+
+pub struct GlobalHotkeys {
+    manager: GlobalHotKeyManager,
+    events: Receiver<GlobalHotKeyEvent>,
+    bound: Vec<(HotKey, Cmd)>,
+    failed: Vec<Cmd>,
+}
+
+impl GlobalHotkeys {
+    /// `wake` runs on every press: egui draws no frames on its own while the window is
+    /// minimized or hidden, so nothing would read the press until it was shown again.
+    pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Result<Self, global_hotkey::Error> {
+        let manager = GlobalHotKeyManager::new()?;
+        let (tx, events) = unbounded();
+        GlobalHotKeyEvent::set_event_handler(Some(move |event| {
+            let _ = tx.send(event);
+            wake();
+        }));
+        Ok(Self { manager, events, bound: Vec::new(), failed: Vec::new() })
+    }
+
+    /// Replaces what's registered with `bindings`. Another app holding a combination is
+    /// common: the others still register, and [`Self::failed`] says which didn't.
+    pub fn register(&mut self, bindings: &Bindings) {
+        self.unregister_all();
+        for cmd in Cmd::GLOBAL {
+            let combo = bindings.get(cmd);
+            // Not set, or switched off: nothing to take.
+            if combo.is_empty() || !bindings.enabled || !bindings.is_on(cmd) {
+                continue;
+            }
+            let result = combo.parse::<HotKey>().map_err(|e| e.to_string()).and_then(|hotkey| {
+                self.manager.register(hotkey).map(|()| hotkey).map_err(|e| e.to_string())
+            });
+            match result {
+                Ok(hotkey) => self.bound.push((hotkey, cmd)),
+                Err(e) => {
+                    log::warn!("could not register {combo} for {}: {e}", cmd.label());
+                    self.failed.push(cmd);
+                }
+            }
+        }
+    }
+
+    /// Lets go of every combination, and forgets presses not read yet.
+    pub fn unregister_all(&mut self) {
+        for (hotkey, _) in self.bound.drain(..) {
+            if let Err(e) = self.manager.unregister(hotkey) {
+                log::warn!("could not unregister {hotkey}: {e}");
+            }
+        }
+        self.failed.clear();
+        while self.events.try_recv().is_ok() {}
+    }
+
+    pub fn failed(&self, cmd: Cmd) -> bool {
+        self.failed.contains(&cmd)
+    }
+
+    /// The commands pressed since the last call, oldest first.
+    pub fn pressed(&self) -> Vec<Cmd> {
+        self.events
+            .try_iter()
+            .filter(|e| e.state == HotKeyState::Pressed)
+            .filter_map(|e| self.bound.iter().find(|(h, _)| h.id() == e.id).map(|(_, cmd)| *cmd))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bindings_round_trip_through_disk() {
+        let dir = std::env::temp_dir().join(format!("ytm-rs-hotkeys-{}", std::process::id()));
+        let mut bindings = Bindings::default();
+        bindings.set(Cmd::Next, HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyJ).into_string());
+        bindings.save(&dir).unwrap();
+        assert_eq!(Bindings::load(&dir), bindings);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_file_gives_the_defaults() {
+        assert_eq!(Bindings::load(Path::new("no-such-folder-for-ytm-rs")), Bindings::default());
+    }
+
+    #[test]
+    fn a_partial_file_keeps_the_defaults_for_the_rest() {
+        let bindings: Bindings = serde_json::from_str(r#"{ "next": "control+alt+KeyJ" }"#).unwrap();
+        assert_eq!(bindings.get(Cmd::Next), "control+alt+KeyJ");
+        assert_eq!(bindings.get(Cmd::Prev), Bindings::default().get(Cmd::Prev));
+        assert_eq!(bindings.get(Cmd::OpenSettings), Bindings::default().get(Cmd::OpenSettings));
+    }
+
+    #[test]
+    fn every_default_is_a_distinct_valid_combination() {
+        let d = Bindings::default();
+        // Recognize song starts unset.
+        assert_eq!(d.get(Cmd::Recognize), "");
+        assert!(keycaps(d.get(Cmd::Recognize)).is_empty());
+        for cmd in Cmd::all().filter(|c| *c != Cmd::Recognize && !d.get(*c).is_empty()) {
+            let hotkey: HotKey = d.get(cmd).parse().unwrap();
+            assert!(safe_to_grab(hotkey.mods));
+            assert_eq!(d.used_by(hotkey, cmd), None);
+        }
+    }
+
+    #[test]
+    fn a_saved_combination_survives_its_own_string() {
+        let hotkey = HotKey::new(Some(Modifiers::SHIFT | Modifiers::ALT), Code::Equal);
+        assert_eq!(hotkey.into_string().parse::<HotKey>().unwrap().id(), hotkey.id());
+    }
+
+    #[test]
+    fn used_by_finds_the_other_command_only() {
+        let d = Bindings::default();
+        let next: HotKey = d.get(Cmd::Next).parse().unwrap();
+        assert_eq!(d.used_by(next, Cmd::Prev), Some(Cmd::Next));
+        assert_eq!(d.used_by(next, Cmd::Next), None);
+    }
+
+    #[test]
+    fn typing_keys_are_not_safe_to_grab() {
+        assert!(!safe_to_grab(Modifiers::empty()));
+        assert!(!safe_to_grab(Modifiers::SHIFT));
+        assert!(safe_to_grab(Modifiers::SHIFT | Modifiers::ALT));
+        assert!(safe_to_grab(Modifiers::CONTROL));
+        assert!(safe_alone(Code::F13) && safe_alone(Code::F24));
+        assert!(!safe_alone(Code::F12) && !safe_alone(Code::KeyP));
+    }
+
+    #[test]
+    fn switches_round_trip_and_an_old_file_has_them_on() {
+        let old: Bindings = serde_json::from_str(r#"{ "next": "control+alt+KeyJ" }"#).unwrap();
+        assert!(old.enabled && Cmd::all().all(|c| old.is_on(c)));
+        let mut b = Bindings { enabled: false, ..Bindings::default() };
+        b.set_on(Cmd::Next, false);
+        b.set_on(Cmd::Prev, false);
+        b.set_on(Cmd::Prev, true);
+        let back: Bindings = serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap();
+        assert_eq!(back, b);
+        assert!(!back.is_on(Cmd::Next) && back.is_on(Cmd::Prev));
+    }
+
+    #[test]
+    fn keycaps_read_like_the_keyboard() {
+        let alt = if cfg!(target_os = "macos") { "Option" } else { "Alt" };
+        assert_eq!(keycaps("shift+alt+KeyP"), [alt, "Shift", "P"]);
+        assert_eq!(keycaps("control+Digit7"), ["Ctrl", "7"]);
+        assert_eq!(keycaps("alt+Equal"), [alt, "="]);
+        assert_eq!(keycaps("alt+F9"), [alt, "F9"]);
+        assert_eq!(keycaps("F16"), ["F16"]);
+        assert_eq!(keycaps("not a key"), ["not a key"]);
+    }
+}
